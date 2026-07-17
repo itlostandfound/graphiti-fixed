@@ -17,6 +17,8 @@ except ImportError:
 # Kuzu support removed - FalkorDB is now the default
 from graphiti_core.embedder import EmbedderClient, OpenAIEmbedder
 from graphiti_core.llm_client import LLMClient, OpenAIClient
+# PATCHED: see the case 'openai' block in LLMClientFactory.create() below
+from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
 from graphiti_core.llm_client.config import LLMConfig as GraphitiLLMConfig
 
 # Try to import additional providers if available
@@ -119,24 +121,51 @@ class LLMClientFactory:
                 # Use the same model for both main and small model slots
                 small_model = config.model
 
+                # PATCHED: api_url was never read here at all -- EmbedderFactory.create()
+                # a few dozen lines below already does this correctly for the embedder
+                # ("base_url=config.providers.openai.api_url,  # Support custom endpoints
+                # like Ollama") but the LLM path was missing the equivalent line entirely,
+                # so every request silently went to real api.openai.com regardless of what
+                # OLLAMA_BASE_URL/api_url was configured to -- 401 Incorrect API key, since
+                # an Ollama Cloud key obviously isn't a valid OpenAI one.
+                api_url = config.providers.openai.api_url
+
                 llm_config = CoreLLMConfig(
                     api_key=api_key,
                     model=config.model,
                     small_model=small_model,
                     temperature=config.temperature,
                     max_tokens=config.max_tokens,
+                    base_url=api_url,
                 )
 
-                # Check if this is a reasoning model (o1, o3, gpt-5 family)
-                reasoning_prefixes = ('o1', 'o3', 'gpt-5')
-                is_reasoning_model = config.model.startswith(reasoning_prefixes)
+                # PATCHED: OpenAIClient hardcodes the Responses API
+                # (self.client.responses.parse(...) -> POST /v1/responses), which only
+                # real OpenAI implements -- Ollama's (and most other providers')
+                # OpenAI-compatible layer only supports /v1/chat/completions. Even with
+                # base_url fixed above, OpenAIClient would still 404/fail against
+                # anything that isn't real OpenAI. OpenAIGenericClient targets
+                # /v1/chat/completions instead ("This client targets any
+                # OpenAI-compatible /chat/completions endpoint" per its own docstring)
+                # and respects base_url correctly -- use it for anything not actually
+                # pointed at api.openai.com, matching what the embedder side has always
+                # done via the plain openai.OpenAIEmbedder (base_url-driven, no
+                # Responses-API equivalent to worry about).
+                is_real_openai = not api_url or 'api.openai.com' in api_url
 
-                # Only pass reasoning/verbosity parameters for reasoning models (gpt-5 family)
-                if is_reasoning_model:
-                    return OpenAIClient(config=llm_config, reasoning='minimal', verbosity='low')
+                if is_real_openai:
+                    # Check if this is a reasoning model (o1, o3, gpt-5 family)
+                    reasoning_prefixes = ('o1', 'o3', 'gpt-5')
+                    is_reasoning_model = config.model.startswith(reasoning_prefixes)
+
+                    # Only pass reasoning/verbosity parameters for reasoning models (gpt-5 family)
+                    if is_reasoning_model:
+                        return OpenAIClient(config=llm_config, reasoning='minimal', verbosity='low')
+                    else:
+                        # For non-reasoning models, explicitly pass None to disable these parameters
+                        return OpenAIClient(config=llm_config, reasoning=None, verbosity=None)
                 else:
-                    # For non-reasoning models, explicitly pass None to disable these parameters
-                    return OpenAIClient(config=llm_config, reasoning=None, verbosity=None)
+                    return OpenAIGenericClient(config=llm_config)
 
             case 'azure_openai':
                 if not HAS_AZURE_LLM:

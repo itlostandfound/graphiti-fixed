@@ -13,11 +13,53 @@ from typing import Any, Optional
 
 from dotenv import load_dotenv
 from graphiti_core import Graphiti
+
+# PATCHED: local reranker, no OpenAI key required. BGERerankerClient needs
+# sentence-transformers -- the "providers" extra in mcp_server's pyproject.toml
+# lists it, but the actual published zepai/knowledge-graph-mcp:1.0.2-standalone
+# image on Docker Hub doesn't have it installed regardless (confirmed by this
+# import failing at runtime, not by re-reading the Dockerfile again). Fall back
+# to a dependency-free lexical-overlap reranker rather than crash-looping --
+# weaker than a real cross-encoder, but retrieval already went through
+# semantic + BM25 + graph traversal before reranking even runs, so this is a
+# refinement step, not the primary relevance signal.
+try:
+    from graphiti_core.cross_encoder.bge_reranker_client import BGERerankerClient
+
+    _CrossEncoderImpl = BGERerankerClient
+except ImportError:
+    from graphiti_core.cross_encoder.client import CrossEncoderClient
+
+    class _LexicalOverlapRerankerClient(CrossEncoderClient):
+        async def rank(self, query: str, passages: list[str]) -> list[tuple[str, float]]:
+            if not passages:
+                return []
+            query_terms = set(query.lower().split())
+            scored = [
+                (p, len(query_terms & set(p.lower().split())) / max(len(query_terms), 1))
+                for p in passages
+            ]
+            scored.sort(key=lambda x: x[1], reverse=True)
+            return scored
+
+    _CrossEncoderImpl = _LexicalOverlapRerankerClient
 from graphiti_core.edges import EntityEdge
 from graphiti_core.nodes import EpisodeType, EpisodicNode
 from graphiti_core.search.search_filters import SearchFilters
 from graphiti_core.utils.maintenance.graph_data_operations import clear_data
 from mcp.server.fastmcp import FastMCP
+# PATCHED: see getzep/graphiti#1205 -- FastMCP.__init__ defaults host to
+# "127.0.0.1" and auto-enables DNS rebinding protection (allowed_hosts locked
+# to localhost-only) whenever transport_security isn't explicitly passed.
+# server.host="0.0.0.0" from config.yaml is only applied *after* construction
+# (mcp.settings.host = ... further down), which doesn't retroactively fix
+# allowed_hosts -- so every request through Traefik with a real Host header
+# gets "421 Invalid Host header" no matter what config.yaml says. Disabling
+# it outright here is correct for this deployment: DNS rebinding protection
+# defends a *localhost-bound* service against malicious-webpage-via-browser
+# attacks, which isn't the threat model for a server intentionally exposed
+# through Traefik behind TLS.
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel
 from starlette.responses import JSONResponse
 
@@ -144,9 +186,15 @@ API keys are provided for any language model operations.
 """
 
 # MCP server instance
+# PATCHED: transport_security= explicitly disables DNS rebinding protection
+# -- see the import comment above for why. Without this, host is unset here
+# (defaults to "127.0.0.1" inside FastMCP.__init__), which triggers
+# auto-enabled protection with a localhost-only allowed_hosts list that the
+# later config.server.host assignment can't undo.
 mcp = FastMCP(
     'Graphiti Agent Memory',
     instructions=GRAPHITI_MCP_INSTRUCTIONS,
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
 )
 
 # Global services
@@ -210,6 +258,14 @@ class GraphitiService:
             self.entity_types = custom_types
 
             # Initialize Graphiti client with appropriate driver
+            # PATCHED: explicit cross_encoder= -- upstream never passes one here, so
+            # graphiti_core silently defaults to OpenAIRerankerClient(), which requires
+            # a real OPENAI_API_KEY and hardcodes model "gpt-4.1-nano" + OpenAI-tokenizer
+            # -specific logit_bias token IDs (meaningless against any other model).
+            # _CrossEncoderImpl is BGERerankerClient if sentence-transformers is
+            # actually available, otherwise the dependency-free fallback above --
+            # see the import block at the top of this file.
+            cross_encoder = _CrossEncoderImpl()
             try:
                 if self.config.database.provider.lower() == 'falkordb':
                     # For FalkorDB, create a FalkorDriver instance directly
@@ -226,6 +282,7 @@ class GraphitiService:
                         graph_driver=falkor_driver,
                         llm_client=llm_client,
                         embedder=embedder_client,
+                        cross_encoder=cross_encoder,
                         max_coroutines=self.semaphore_limit,
                     )
                 else:
@@ -236,6 +293,7 @@ class GraphitiService:
                         password=db_config['password'],
                         llm_client=llm_client,
                         embedder=embedder_client,
+                        cross_encoder=cross_encoder,
                         max_coroutines=self.semaphore_limit,
                     )
             except Exception as db_error:
