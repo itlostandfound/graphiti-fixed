@@ -84,6 +84,19 @@ async def get_graphiti(settings: ZepEnvDep):
     if settings.model_name is not None:
         client.llm_client.model = settings.model_name
 
+    # PATCHED: upstream never applies these to the embedder at all -- it's
+    # left on graphiti_core's bare OpenAIEmbedder() default (hardcoded model
+    # "text-embedding-3-small", connection falls through to the openai-python
+    # SDK's own OPENAI_API_KEY/OPENAI_BASE_URL env var fallback, which is why
+    # it happened to share the LLM's connection by accident before this
+    # patch). Now explicit and independently configurable.
+    if settings.embedder_api_url is not None:
+        client.embedder.config.base_url = settings.embedder_api_url
+    if settings.embedder_api_key is not None:
+        client.embedder.config.api_key = settings.embedder_api_key
+    if settings.embedding_model_name is not None:
+        client.embedder.config.embedding_model = settings.embedding_model_name
+
     try:
         yield client
     finally:
