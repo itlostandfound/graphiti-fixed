@@ -165,7 +165,25 @@ class LLMClientFactory:
                         # For non-reasoning models, explicitly pass None to disable these parameters
                         return OpenAIClient(config=llm_config, reasoning=None, verbosity=None)
                 else:
-                    return OpenAIGenericClient(config=llm_config)
+                    # PATCHED: two more fixes needed for OpenAIGenericClient specifically.
+                    # (a) structured_output_mode defaults to 'json_schema', which relies on
+                    # the provider actually constraining output to match -- Ollama Cloud
+                    # (at least the model tested against here) accepts the response_format
+                    # parameter but doesn't enforce it, so the model emits a bare JSON array
+                    # instead of the wrapped object graphiti_core expects, crashing with
+                    # "argument after ** must be a mapping, not list". 'json_object' embeds
+                    # the schema into the prompt text instead of relying on API-side
+                    # enforcement -- the documented fallback for exactly this failure mode.
+                    # (b) OpenAIGenericClient.__init__ has its own max_tokens parameter
+                    # (default 16384) that unconditionally overrides whatever config.max_tokens
+                    # was set to -- it does NOT inherit it from the config object the way
+                    # every other field on this client does. Passing it through explicitly so
+                    # config.yaml's llm.max_tokens actually takes effect here.
+                    return OpenAIGenericClient(
+                        config=llm_config,
+                        max_tokens=llm_config.max_tokens,
+                        structured_output_mode='json_object',
+                    )
 
             case 'azure_openai':
                 if not HAS_AZURE_LLM:
